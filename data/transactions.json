@@ -1,0 +1,44 @@
+[
+  {
+    "id": "552f0d75-8499-4c3f-abda-25a7fa0fd8cc",
+    "assetType": "stock",
+    "side": "buy",
+    "symbol": "AAPL",
+    "quantity": 1,
+    "price": 200,
+    "date": "2026-04-23",
+    "notes": ""
+  },
+  {
+    "id": "104e98d1-f03c-405d-a0ad-387fcb9ad260",
+    "assetType": "stock",
+    "side": "buy",
+    "symbol": "TSLA",
+    "quantity": 1,
+    "price": 300,
+    "date": "2026-04-23",
+    "notes": ""
+  },
+  {
+    "id": "a9c0369e-1de5-45be-ae17-15a07f125548",
+    "assetType": "crypto",
+    "side": "buy",
+    "symbol": "BTCUSDT",
+    "assetName": "Bitcoin",
+    "quantity": 0.001,
+    "price": 67000,
+    "date": "2026-04-23",
+    "notes": ""
+  },
+  {
+    "id": "6100d59d-6dbe-457e-8903-f032258a1b06",
+    "assetType": "crypto",
+    "side": "buy",
+    "symbol": "USDTUSDT",
+    "assetName": "Tether",
+    "quantity": 150,
+    "price": 1.033,
+    "date": "2026-04-23",
+    "notes": ""
+  }
+]
