@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/src/lib/prisma";
 import { auth } from "@/auth";
+import { getCedearRatio } from "@/src/lib/cedears";
 
-type AssetType = "stock" | "crypto";
+type AssetType = "stock" | "crypto" | "ars" | "cedear";
 
 type Tx = {
   assetType: AssetType;
@@ -10,6 +11,7 @@ type Tx = {
   symbol: string;
   quantity: number;
   price: number;
+  currency: string;
   date: Date;
 };
 
@@ -70,25 +72,44 @@ function resolvePointPrice(point: string, history: Map<string, number>): number 
 }
 
 async function fetchStockDaily(symbol: string): Promise<Map<string, number>> {
-  const normalized = normalizeStockSymbol(symbol);
   const map = new Map<string, number>();
 
   try {
-    const res = await fetch(`https://stooq.com/q/d/l/?s=${normalized}&i=d`, { cache: "no-store" });
+    const res = await fetch(`https://query2.finance.yahoo.com/v8/finance/chart/${symbol}?interval=1d&range=1y`, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+      },
+      cache: "no-store",
+    });
     if (!res.ok) return map;
-    const text = (await res.text()).trim();
-    const lines = text.split(/\r?\n/);
 
-    for (const line of lines.slice(1)) {
-      const cols = line.split(",");
-      if (cols.length < 5) continue;
-      const key = cols[0]?.slice(0, 10);
-      const close = Number(cols[4]);
-      if (!key || !Number.isFinite(close) || close <= 0) continue;
-      map.set(key, close);
+    const data = await res.json() as {
+      chart?: {
+        result?: Array<{
+          timestamp?: number[];
+          indicators?: {
+            quote?: Array<{
+              close?: Array<number | null>;
+            }>;
+          };
+        }>;
+      };
+    };
+
+    const result = data.chart?.result?.[0];
+    const timestamps = result?.timestamp || [];
+    const closes = result?.indicators?.quote?.[0]?.close || [];
+
+    for (let i = 0; i < timestamps.length; i++) {
+      const ts = timestamps[i];
+      const close = closes[i];
+      if (typeof ts === "number" && typeof close === "number" && close > 0) {
+        const dateStr = new Date(ts * 1000).toISOString().slice(0, 10);
+        map.set(dateStr, close);
+      }
     }
-  } catch {
-    return map;
+  } catch (err) {
+    console.error(`Error fetching Yahoo daily for ${symbol}:`, err);
   }
 
   return map;
@@ -121,15 +142,15 @@ async function fetchCryptoDaily(symbol: string): Promise<Map<string, number>> {
   return map;
 }
 
-function holdingsAtPoint(transactions: Tx[], point: string): Map<string, { assetType: AssetType; qty: number }> {
+function holdingsAtPoint(transactions: Tx[], point: string): Map<string, { assetType: AssetType; qty: number; symbol: string; currency: string }> {
   const [year, month, day] = point.split("-").map(Number);
   const pointEnd = new Date(Date.UTC(year, month - 1, day, 23, 59, 59, 999));
-  const bySymbol = new Map<string, { assetType: AssetType; qty: number }>();
+  const byKey = new Map<string, { assetType: AssetType; qty: number; symbol: string; currency: string }>();
 
   for (const tx of transactions) {
     if (tx.date > pointEnd) continue;
-    const key = tx.symbol;
-    const current = bySymbol.get(key) ?? { assetType: tx.assetType, qty: 0 };
+    const key = `${tx.symbol}:${tx.currency}`;
+    const current = byKey.get(key) ?? { assetType: tx.assetType, qty: 0, symbol: tx.symbol, currency: tx.currency };
 
     if (tx.side === "buy") {
       current.qty += tx.quantity;
@@ -139,13 +160,12 @@ function holdingsAtPoint(transactions: Tx[], point: string): Map<string, { asset
       if (current.qty < 1e-10) current.qty = 0;
     }
 
-    current.assetType = tx.assetType;
-    bySymbol.set(key, current);
+    byKey.set(key, current);
   }
 
-  const holdings = new Map<string, { assetType: AssetType; qty: number }>();
-  for (const [symbol, value] of bySymbol.entries()) {
-    if (value.qty > 0) holdings.set(symbol, { assetType: value.assetType, qty: value.qty });
+  const holdings = new Map<string, { assetType: AssetType; qty: number; symbol: string; currency: string }>();
+  for (const [key, value] of byKey.entries()) {
+    if (value.qty > 0) holdings.set(key, value);
   }
 
   return holdings;
@@ -180,12 +200,28 @@ export async function GET() {
     return NextResponse.json({ points: [] as Point[] });
   }
 
+  let exchangeRate = 1495;
+  try {
+    const res = await fetch("https://dolarapi.com/v1/dolares/oficial", {
+      next: { revalidate: 3600 }
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { venta: number };
+      if (typeof data.venta === "number" && data.venta > 0) {
+        exchangeRate = data.venta;
+      }
+    }
+  } catch (err) {
+    console.error("Error fetching official rate in performance api:", err);
+  }
+
   const transactions: Tx[] = records.map((r: (typeof records)[number]) => ({
     assetType: r.assetType as AssetType,
     side: r.side as "buy" | "sell",
     symbol: r.symbol,
     quantity: r.quantity,
     price: r.price,
+    currency: r.currency,
     date: r.date,
   }));
 
@@ -193,7 +229,13 @@ export async function GET() {
   const end = new Date();
   const days = listDays(start, end);
 
-  const stockSymbols = Array.from(new Set(transactions.filter((tx) => tx.assetType === "stock").map((tx) => tx.symbol)));
+  const stockSymbols = Array.from(
+    new Set(
+      transactions
+        .filter((tx) => tx.assetType === "stock" || tx.assetType === "cedear")
+        .map((tx) => (tx.assetType === "cedear" && !tx.symbol.endsWith(".BA") ? `${tx.symbol}.BA` : tx.symbol))
+    )
+  );
   const cryptoSymbols = Array.from(new Set(transactions.filter((tx) => tx.assetType === "crypto").map((tx) => tx.symbol)));
 
   const stockHistoryEntries = await Promise.all(stockSymbols.map(async (symbol) => [symbol, await fetchStockDaily(symbol)] as const));
@@ -208,14 +250,24 @@ export async function GET() {
     const holdings = holdingsAtPoint(transactions, day);
     let total = 0;
 
-    for (const [symbol, holding] of holdings.entries()) {
-      const history = historyMap.get(symbol);
+    for (const [key, holding] of holdings.entries()) {
+      const targetSymbol = holding.assetType === "cedear" && !holding.symbol.endsWith(".BA") ? `${holding.symbol}.BA` : holding.symbol;
+      const history = historyMap.get(targetSymbol) ?? historyMap.get(holding.symbol);
       const marketPrice = history ? resolvePointPrice(day, history) : null;
-      const txHistory = txPriceMap.get(symbol);
+      const txHistory = txPriceMap.get(holding.symbol);
       const txPrice = txHistory ? resolvePointPrice(day, txHistory) : null;
       const price = marketPrice ?? txPrice;
       if (!price) continue;
-      total += holding.qty * price;
+
+      let val = holding.qty * price;
+      if (holding.assetType === "ars") {
+        val = val / exchangeRate;
+      } else if (holding.assetType === "cedear" && marketPrice) {
+        val = val / exchangeRate;
+      } else if (holding.currency === "ARS" && !marketPrice) {
+        val = val / exchangeRate;
+      }
+      total += val;
     }
 
     return { label: day, value: total };

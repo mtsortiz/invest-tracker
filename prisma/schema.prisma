@@ -21,6 +21,7 @@ model Transaction {
   assetName String?
   quantity  Float
   price     Float
+  currency  String   @default("USD")
   date      DateTime
   notes     String
   createdAt DateTime @default(now())

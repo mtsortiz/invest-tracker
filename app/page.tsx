@@ -2,8 +2,9 @@
 
 import { FormEvent, MouseEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { signIn, signOut, useSession } from "next-auth/react";
+import { getCedearRatio } from "@/src/lib/cedears";
 
-type AssetType = "stock" | "crypto";
+type AssetType = "stock" | "crypto" | "ars" | "cedear";
 type Side = "buy" | "sell";
 type Theme = "light" | "dark";
 type PerformanceRange = "1W" | "1M" | "1Y" | "ALL";
@@ -24,6 +25,7 @@ type Transaction = {
   assetName?: string;
   quantity: number;
   price: number;
+  currency: string;
   date: string;
   notes: string;
 };
@@ -35,6 +37,7 @@ type Holding = {
   assetName?: string;
   quantity: number;
   totalCost: number;
+  currency: string;
 };
 
 type EnrichedPosition = Holding & {
@@ -51,6 +54,7 @@ type TransactionForm = {
   assetText: string;
   quantity: string;
   price: string;
+  currency: string;
   date: string;
   notes: string;
 };
@@ -98,6 +102,14 @@ function fmtMoney(value: number): string {
   }).format(value || 0);
 }
 
+function fmtMoneyArs(value: number): string {
+  return new Intl.NumberFormat("es-AR", {
+    style: "currency",
+    currency: "ARS",
+    maximumFractionDigits: 2,
+  }).format(value || 0);
+}
+
 function fmtCompactMoney(value: number): string {
   return new Intl.NumberFormat("en-US", {
     style: "currency",
@@ -128,29 +140,42 @@ function parsePointDate(label: string): Date {
 }
 
 function filterPerformanceByRange(points: PerformancePoint[], range: PerformanceRange): PerformancePoint[] {
-  if (range === "ALL") {
-    return points;
+  let filtered = points;
+  if (range !== "ALL") {
+    const now = new Date();
+    const cutoff = new Date(now);
+
+    if (range === "1W") {
+      cutoff.setDate(cutoff.getDate() - 7);
+    } else if (range === "1M") {
+      cutoff.setMonth(cutoff.getMonth() - 1);
+    } else if (range === "1Y") {
+      cutoff.setFullYear(cutoff.getFullYear() - 1);
+    }
+
+    filtered = points.filter((point) => parsePointDate(point.label) >= cutoff);
   }
-
-  const now = new Date();
-  const cutoff = new Date(now);
-
-  if (range === "1W") {
-    cutoff.setDate(cutoff.getDate() - 7);
-  } else if (range === "1M") {
-    cutoff.setMonth(cutoff.getMonth() - 1);
-  } else if (range === "1Y") {
-    cutoff.setFullYear(cutoff.getFullYear() - 1);
-  }
-
-  const filtered = points.filter((point) => parsePointDate(point.label) >= cutoff);
 
   if (filtered.length >= 2) {
     return filtered;
   }
 
-  // Keep at least two points to avoid a degenerate chart in narrow ranges.
-  return points.slice(-Math.min(2, points.length));
+  if (points.length >= 2) {
+    return points.slice(-2);
+  }
+
+  if (points.length === 1) {
+    const singlePoint = points[0];
+    const prevDate = new Date(parsePointDate(singlePoint.label));
+    prevDate.setDate(prevDate.getDate() - 1);
+    const prevLabel = prevDate.toISOString().slice(0, 10);
+    return [
+      { label: prevLabel, value: 0 },
+      singlePoint,
+    ];
+  }
+
+  return points;
 }
 
 function parsePositiveNumber(value: string): number | null {
@@ -222,7 +247,7 @@ function getOpenHoldings(transactions: Transaction[]): Holding[] {
   const map = new Map<string, Holding>();
 
   for (const tx of transactions) {
-    const key = `${tx.assetType}:${tx.symbol}`;
+    const key = `${tx.assetType}:${tx.symbol}:${tx.currency}`;
     if (!map.has(key)) {
       map.set(key, {
         key,
@@ -231,6 +256,7 @@ function getOpenHoldings(transactions: Transaction[]): Holding[] {
         assetName: tx.assetName,
         quantity: 0,
         totalCost: 0,
+        currency: tx.currency,
       });
     }
 
@@ -262,9 +288,9 @@ function getOpenHoldings(transactions: Transaction[]): Holding[] {
   return Array.from(map.values()).filter((h) => h.quantity > 0);
 }
 
-function getLastPriceFallback(symbol: string, transactions: Transaction[]): number {
+function getLastPriceFallback(symbol: string, currency: string, transactions: Transaction[]): number {
   const tx = [...transactions]
-    .filter((t) => t.symbol === symbol)
+    .filter((t) => t.symbol === symbol && t.currency === currency)
     .sort((a, b) => (a.date < b.date ? 1 : -1))[0];
   return tx ? tx.price : 0;
 }
@@ -377,7 +403,7 @@ async function deleteTransaction(id?: string): Promise<void> {
   if (!res.ok) throw new Error("No se pudo borrar la transacción");
 }
 
-async function fetchQuotesFromApi(cryptoSymbols: string[], stockSymbols: string[]): Promise<Record<string, number>> {
+async function fetchQuotesFromApi(cryptoSymbols: string[], stockSymbols: string[]): Promise<{ quotes: Record<string, number>; exchangeRate: number }> {
   const res = await fetch("/api/quotes", {
     method: "POST",
     headers: {
@@ -390,8 +416,11 @@ async function fetchQuotesFromApi(cryptoSymbols: string[], stockSymbols: string[
     throw new Error("No se pudieron actualizar cotizaciones");
   }
 
-  const data = (await res.json()) as { quotes?: Record<string, number> };
-  return data.quotes ?? {};
+  const data = (await res.json()) as { quotes?: Record<string, number>; exchangeRate?: number };
+  return {
+    quotes: data.quotes ?? {},
+    exchangeRate: data.exchangeRate ?? 1550,
+  };
 }
 
 async function fetchPerformancePoints(): Promise<PerformancePoint[]> {
@@ -450,6 +479,7 @@ export default function Home() {
 
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [quotes, setQuotes] = useState<Record<string, number>>({});
+  const [exchangeRate, setExchangeRate] = useState<number>(1550);
   const [performancePoints, setPerformancePoints] = useState<PerformancePoint[]>([]);
   const [lastUpdate, setLastUpdate] = useState("Sin actualizar");
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -465,6 +495,7 @@ export default function Home() {
   const [assetSuggestions, setAssetSuggestions] = useState<AssetOption[]>([]);
   const [assetSearching, setAssetSearching] = useState(false);
   const [selectedAsset, setSelectedAsset] = useState<AssetOption | null>(null);
+  const [isSavingDrive, setIsSavingDrive] = useState(false);
 
   const [form, setForm] = useState<TransactionForm>({
     assetType: "stock",
@@ -472,6 +503,7 @@ export default function Home() {
     assetText: "",
     quantity: "",
     price: "",
+    currency: "USD",
     date: toDateInputValue(),
     notes: "",
   });
@@ -520,27 +552,23 @@ export default function Home() {
   }, [status]);
 
   useEffect(() => {
-    const query = form.assetText.trim();
-    if (selectedAsset && query === assetLabel(selectedAsset)) {
-      const resetTimer = window.setTimeout(() => {
-        setAssetSuggestions([]);
-        setAssetSearching(false);
-      }, 0);
-
-      return () => {
-        clearTimeout(resetTimer);
-      };
+    if (form.assetType === "ars") {
+      setAssetSuggestions([]);
+      setAssetSearching(false);
+      return;
     }
 
-    if (query.length < 2) {
-      const resetTimer = window.setTimeout(() => {
-        setAssetSuggestions([]);
-        setAssetSearching(false);
-      }, 0);
+    if (selectedAsset) {
+      setAssetSuggestions([]);
+      setAssetSearching(false);
+      return;
+    }
 
-      return () => {
-        clearTimeout(resetTimer);
-      };
+    const query = form.assetText.trim();
+    if (query.length < 2) {
+      setAssetSuggestions([]);
+      setAssetSearching(false);
+      return;
     }
 
     const controller = new AbortController();
@@ -551,13 +579,6 @@ export default function Home() {
         if (controller.signal.aborted) return;
         setAssetSuggestions(results);
 
-        const normalizedQuery = query.toLowerCase();
-        const exact = results.find(
-          (asset) => asset.symbol.toLowerCase() === normalizedQuery || asset.name.toLowerCase() === normalizedQuery
-        );
-        if (exact) {
-          setSelectedAsset(exact);
-        }
       } catch {
         if (!controller.signal.aborted) setAssetSuggestions([]);
       } finally {
@@ -572,13 +593,63 @@ export default function Home() {
   }, [form.assetText, form.assetType, selectedAsset]);
 
   const holdings = useMemo(() => getOpenHoldings(transactions), [transactions]);
-  const holdingsSignature = useMemo(() => holdings.map((h) => `${h.assetType}:${h.symbol}`).sort().join("|"), [holdings]);
+  const holdingsSignature = useMemo(() => holdings.map((h) => `${h.assetType}:${h.symbol}:${h.currency}`).sort().join("|"), [holdings]);
+
+  const openHoldingsForSell = useMemo(() => {
+    if (!editingTransactionId) return holdings;
+    const editingTx = transactions.find((t) => t.id === editingTransactionId);
+    if (!editingTx) return holdings;
+    const exists = holdings.some(
+      (h) => h.symbol === editingTx.symbol && h.assetType === editingTx.assetType && h.currency === editingTx.currency
+    );
+    if (exists) return holdings;
+    return [
+      ...holdings,
+      {
+        key: `${editingTx.assetType}:${editingTx.symbol}:${editingTx.currency}`,
+        assetType: editingTx.assetType,
+        symbol: editingTx.symbol,
+        assetName: editingTx.assetName,
+        quantity: editingTx.quantity,
+        totalCost: editingTx.quantity * editingTx.price,
+        currency: editingTx.currency,
+      },
+    ];
+  }, [holdings, editingTransactionId, transactions]);
 
   const positions = useMemo<EnrichedPosition[]>(() => {
     return holdings
       .map((h) => {
         const avgCost = h.totalCost / h.quantity;
-        const quote = quotes[h.symbol] ?? getLastPriceFallback(h.symbol, transactions);
+        let quote = 0;
+
+        if (h.assetType === "ars") {
+          quote = getLastPriceFallback(h.symbol, "ARS", transactions);
+        } else if (h.assetType === "cedear") {
+          const baSymbol = h.symbol.endsWith(".BA") ? h.symbol : `${h.symbol}.BA`;
+          const directArsQuote = quotes[baSymbol] ?? quotes[h.symbol];
+          if (directArsQuote !== undefined) {
+            if (h.currency === "ARS") {
+              quote = directArsQuote;
+            } else {
+              quote = directArsQuote / exchangeRate;
+            }
+          } else {
+            quote = getLastPriceFallback(h.symbol, h.currency, transactions);
+          }
+        } else {
+          const usdQuote = quotes[h.symbol];
+          if (usdQuote !== undefined) {
+            if (h.currency === "ARS") {
+              quote = usdQuote * exchangeRate;
+            } else {
+              quote = usdQuote;
+            }
+          } else {
+            quote = getLastPriceFallback(h.symbol, h.currency, transactions);
+          }
+        }
+
         const marketValue = h.quantity * quote;
         const pnl = marketValue - h.totalCost;
         const pnlPct = h.totalCost > 0 ? (pnl / h.totalCost) * 100 : 0;
@@ -593,26 +664,76 @@ export default function Home() {
         };
       })
       .sort((a, b) => b.marketValue - a.marketValue);
-  }, [holdings, quotes, transactions]);
+  }, [holdings, quotes, transactions, exchangeRate]);
 
   const totals = useMemo(() => {
-    const value = positions.reduce((acc, p) => acc + p.marketValue, 0);
-    const cost = positions.reduce((acc, p) => acc + p.totalCost, 0);
-    const pnl = value - cost;
-    const pnlPct = cost > 0 ? (pnl / cost) * 100 : 0;
-    return { value, cost, pnl, pnlPct };
-  }, [positions]);
+    let valueUsd = 0;
+    let costUsd = 0;
+    let valueArs = 0;
+    let costArs = 0;
+
+    for (const p of positions) {
+      if (p.currency === "ARS") {
+        valueArs += p.marketValue;
+        costArs += p.totalCost;
+      } else {
+        valueUsd += p.marketValue;
+        costUsd += p.totalCost;
+      }
+    }
+
+    const combinedValueUsd = valueUsd + (valueArs / exchangeRate);
+    const combinedCostUsd = costUsd + (costArs / exchangeRate);
+    const combinedPnlUsd = combinedValueUsd - combinedCostUsd;
+    const combinedPnlPct = combinedCostUsd > 0 ? (combinedPnlUsd / combinedCostUsd) * 100 : 0;
+
+    const pnlUsd = valueUsd - costUsd;
+    const pnlUsdPct = costUsd > 0 ? (pnlUsd / costUsd) * 100 : 0;
+
+    const pnlArs = valueArs - costArs;
+    const pnlArsPct = costArs > 0 ? (pnlArs / costArs) * 100 : 0;
+
+    return {
+      valueUsd,
+      costUsd,
+      pnlUsd,
+      pnlUsdPct,
+      valueArs,
+      costArs,
+      pnlArs,
+      pnlArsPct,
+      combinedValueUsd,
+      combinedCostUsd,
+      combinedPnlUsd,
+      combinedPnlPct,
+    };
+  }, [positions, exchangeRate]);
 
   const allocationByPosition = useMemo(() => {
-    const total = positions.reduce((acc, position) => acc + position.marketValue, 0);
+    const total = positions.reduce((acc, position) => {
+      const valUsd = position.currency === "ARS"
+        ? position.marketValue / exchangeRate
+        : position.marketValue;
+      return acc + valUsd;
+    }, 0);
     if (!total) return [] as Array<EnrichedPosition & { pct: number; color: string }>;
 
-    return positions.map((position, index) => ({
-      ...position,
-      pct: (position.marketValue / total) * 100,
-      color: ALLOCATION_COLORS[index % ALLOCATION_COLORS.length],
-    }));
-  }, [positions]);
+    return positions
+      .map((position) => {
+        const valUsd = position.currency === "ARS"
+          ? position.marketValue / exchangeRate
+          : position.marketValue;
+        return {
+          ...position,
+          pct: (valUsd / total) * 100,
+        };
+      })
+      .sort((a, b) => b.pct - a.pct)
+      .map((position, index) => ({
+        ...position,
+        color: ALLOCATION_COLORS[index % ALLOCATION_COLORS.length],
+      }));
+  }, [positions, exchangeRate]);
 
   const allocationSegments = useMemo(() => {
     return allocationByPosition.reduce<Array<(typeof allocationByPosition)[number] & { startAngle: number; endAngle: number }>>(
@@ -675,19 +796,17 @@ export default function Home() {
       return;
     }
 
-    if (!holdings.length) {
-      setLastUpdate(`Actualizado: ${new Date().toLocaleTimeString("es-AR")}`);
-      return;
-    }
-
     setIsRefreshing(true);
     setErrorMessage(null);
     const cryptoSymbols = holdings.filter((h) => h.assetType === "crypto").map((h) => h.symbol);
-    const stockSymbols = holdings.filter((h) => h.assetType === "stock").map((h) => h.symbol);
+    const stockSymbols = holdings
+      .filter((h) => h.assetType === "stock" || h.assetType === "cedear")
+      .map((h) => (h.assetType === "cedear" && !h.symbol.endsWith(".BA") ? `${h.symbol}.BA` : h.symbol));
 
     try {
-      const freshQuotes = await fetchQuotesFromApi(cryptoSymbols, stockSymbols);
-      setQuotes((prev) => ({ ...prev, ...freshQuotes }));
+      const data = await fetchQuotesFromApi(cryptoSymbols, stockSymbols);
+      setQuotes((prev) => ({ ...prev, ...data.quotes }));
+      setExchangeRate(data.exchangeRate);
       setLastUpdate(`Actualizado: ${new Date().toLocaleTimeString("es-AR")}`);
     } catch {
       setLastUpdate(`Error de cotizaciones: ${new Date().toLocaleTimeString("es-AR")}`);
@@ -718,7 +837,9 @@ export default function Home() {
   const canSell = (next: Omit<Transaction, "id">) => {
     if (next.side !== "sell") return true;
     const open = getOpenHoldings(transactions);
-    const holding = open.find((h) => h.assetType === next.assetType && h.symbol === next.symbol);
+    const holding = open.find(
+      (h) => h.assetType === next.assetType && h.symbol === next.symbol && h.currency === next.currency
+    );
     return Boolean(holding && holding.quantity >= next.quantity);
   };
 
@@ -734,27 +855,43 @@ export default function Home() {
       return;
     }
 
-    if (!selectedAsset || selectedAsset.assetType !== form.assetType) {
+    if (form.assetType !== "ars" && (!selectedAsset || selectedAsset.assetType !== form.assetType)) {
       setErrorMessage("Elegí un activo válido de la lista antes de guardar.");
+      return;
+    }
+
+    if (form.assetType === "ars" && !form.assetText.trim()) {
+      setErrorMessage("Ingresá el nombre del activo/inversión.");
       return;
     }
 
     const tx: Omit<Transaction, "id"> = {
       assetType: form.assetType,
       side: form.side,
-      symbol: normalizeSymbol(selectedAsset.symbol, form.assetType),
-      assetName: selectedAsset.name,
+      symbol: form.assetType === "ars"
+        ? form.assetText.trim().toUpperCase().replace(/[^A-Z0-9]/g, "_")
+        : normalizeSymbol(selectedAsset!.symbol, form.assetType),
+      assetName: form.assetType === "ars"
+        ? form.assetText.trim()
+        : selectedAsset!.name,
       quantity: qty,
       price: px,
+      currency: form.currency,
       date: form.date,
       notes: form.notes.trim(),
     };
 
-    if (!canSell(tx)) {
-      setErrorMessage("No podés vender más cantidad de la que tenés abierta.");
-      return;
+    if (form.side === "sell") {
+      const match = openHoldingsForSell.find(
+        (h) => h.symbol === tx.symbol && h.assetType === tx.assetType && h.currency === tx.currency
+      );
+      if (!match || qty > match.quantity) {
+        setErrorMessage(`No podés vender más de la cantidad disponible (${match ? match.quantity : 0}).`);
+        return;
+      }
     }
 
+    setIsSavingDrive(true);
     try {
       if (editingTransactionId) {
         const updated = await updateTransaction({ id: editingTransactionId, ...tx });
@@ -770,6 +907,7 @@ export default function Home() {
         assetText: "",
         quantity: "",
         price: "",
+        currency: "USD",
         date: toDateInputValue(),
         notes: "",
       });
@@ -780,6 +918,8 @@ export default function Home() {
       await refreshQuotes();
     } catch {
       setErrorMessage(editingTransactionId ? "No se pudo actualizar la transacción." : "No se pudo guardar la transacción.");
+    } finally {
+      setIsSavingDrive(false);
     }
   };
 
@@ -796,9 +936,10 @@ export default function Home() {
     setForm({
       assetType: tx.assetType,
       side: tx.side,
-      assetText: assetLabel(option),
+      assetText: tx.assetType === "ars" ? (tx.assetName || tx.symbol) : assetLabel(option),
       quantity: String(tx.quantity),
       price: String(tx.price),
+      currency: tx.currency || "USD",
       date: tx.date,
       notes: tx.notes,
     });
@@ -806,12 +947,15 @@ export default function Home() {
   };
 
   const handleDelete = async (id: string) => {
+    setIsSavingDrive(true);
     try {
       await deleteTransaction(id);
       setTransactions((prev) => prev.filter((tx) => tx.id !== id));
       await refreshQuotes();
     } catch {
       setErrorMessage("No se pudo eliminar la transacción.");
+    } finally {
+      setIsSavingDrive(false);
     }
   };
 
@@ -820,6 +964,7 @@ export default function Home() {
       return;
     }
 
+    setIsSavingDrive(true);
     try {
       await deleteTransaction();
       setTransactions([]);
@@ -827,17 +972,26 @@ export default function Home() {
       setLastUpdate("Sin actualizar");
     } catch {
       setErrorMessage("No se pudo vaciar el portfolio.");
+    } finally {
+      setIsSavingDrive(false);
     }
   };
 
   const totalPositions = positions.length;
   const totalAssets = positions.reduce((acc, p) => acc + p.quantity, 0);
-  const monthReturn = totals.cost > 0 ? (totals.pnl / totals.cost) * 100 : 0;
+  const monthReturn = totals.combinedCostUsd > 0 ? (totals.combinedPnlUsd / totals.combinedCostUsd) * 100 : 0;
   const assetSearchEmpty =
     !selectedAsset && !assetSearching && form.assetText.trim().length >= 2 && assetSuggestions.length === 0;
   const selectedLabel = assetLabel(selectedAsset);
   const userDisplayName = session?.user?.name?.trim() || "Lagom Invest";
   const userInitial = userDisplayName.slice(0, 1).toUpperCase() || "L";
+
+  const selectedHolding = useMemo(() => {
+    if (form.side !== "sell" || !selectedAsset) return null;
+    return openHoldingsForSell.find(
+      (h) => h.symbol === selectedAsset.symbol && h.assetType === selectedAsset.assetType && h.currency === form.currency
+    );
+  }, [form.side, selectedAsset, form.currency, openHoldingsForSell]);
 
   if (status === "loading") {
     return (
@@ -903,6 +1057,7 @@ export default function Home() {
               assetText: "",
               quantity: "",
               price: "",
+              currency: "USD",
               date: toDateInputValue(),
               notes: "",
             });
@@ -934,22 +1089,42 @@ export default function Home() {
             </span>
             <span className="sr-only">{isSidebarExpanded ? "Collapse menu" : "Expand menu"}</span>
           </button>
-          <div className="top-greeting" aria-live="polite">
-            {greeting}
+          <div style={{ display: "flex", alignItems: "center", gap: "12px", marginLeft: "auto" }}>
+            {session && (
+              <div className={`drive-sync-status ${isSavingDrive ? "is-syncing" : ""}`} title={isSavingDrive ? "Sincronizando con Google Drive..." : "Respaldo en Google Drive al día"}>
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" className="cloud-icon">
+                  <path d="M17.5 19A3.5 3.5 0 0 0 21 15.5c0-2.79-2.54-4.5-5-4.5-.48 0-.96.06-1.41.17A5.5 5.5 0 0 0 5 13c0 .34.03.68.09 1.01A4.5 4.5 0 0 0 6.5 22h11" />
+                </svg>
+                <span style={{ fontSize: "0.78rem", fontWeight: 700, color: "var(--muted)" }}>
+                  {isSavingDrive ? "Guardando..." : "Nube"}
+                </span>
+                {isSavingDrive ? (
+                  <span className="sync-spinner"></span>
+                ) : (
+                  <span className="sync-dot"></span>
+                )}
+              </div>
+            )}
+            <div className="top-greeting" aria-live="polite">
+              {greeting}
+            </div>
           </div>
         </header>
 
         <section className="hero-card">
           <div className="hero-copy">
-            <div className="eyebrow">TOTAL PORTFOLIO VALUE</div>
-            <div className="hero-value">{fmtMoney(totals.value)}</div>
+            <div className="eyebrow">TOTAL PORTFOLIO VALUE (CONSOLIDATED)</div>
+            <div className="hero-value">{fmtMoney(totals.combinedValueUsd)}</div>
+            <div style={{ display: "flex", gap: "20px", marginTop: "4px", marginBottom: "12px", flexWrap: "wrap" }}>
+              <div style={{ fontSize: "1.05rem" }}>USD Port: <strong style={{ color: "var(--text)" }}>{fmtMoney(totals.valueUsd)}</strong></div>
+              <div style={{ fontSize: "1.05rem" }}>ARS Port: <strong style={{ color: "var(--text)" }}>{fmtMoneyArs(totals.valueArs)}</strong></div>
+            </div>
             <div className={`hero-badge ${signedClass(monthReturn)}`}>
               {monthReturn >= 0 ? "+" : ""}
               {fmtNumber(monthReturn, 2)}% Return
             </div>
             <p className="hero-text">
-              Portfolio positions update from live market data and the dashboard recalculates value, allocation, and
-              performance automatically.
+              Portfolio positions update from live market data. ARS investments are converted to USD at the current rate ({fmtMoneyArs(exchangeRate)}).
             </p>
           </div>
           <div className="hero-actions">
@@ -960,7 +1135,7 @@ export default function Home() {
                 setEditingTransactionId(null);
                 setSelectedAsset(null);
                 setAssetSuggestions([]);
-                setForm((prev) => ({ ...prev, assetText: "", side: "buy" }));
+                setForm((prev) => ({ ...prev, assetText: "", side: "buy", currency: prev.assetType === "ars" ? "ARS" : "USD" }));
                 setIsFormOpen(true);
               }}
             >
@@ -970,21 +1145,28 @@ export default function Home() {
         </section>
 
         {errorMessage ? <div className="status-bar error">{errorMessage}</div> : null}
-        <div className="status-bar">
-          Sesión Google activa. Próximo paso: vincular Google Drive para usarlo como base de datos personal por usuario.
-        </div>
         <div className="status-bar">{lastUpdate}</div>
 
         <section className="metrics-row">
           <div className="metric-card soft">
             <div className="metric-label">Capital Invested</div>
-            <div className="metric-value">{fmtMoney(totals.cost)}</div>
-            <div className="metric-meta">Avg cost basis across active positions</div>
+            <div className="metric-value" style={{ fontSize: "1.45rem" }}>
+              {fmtMoney(totals.costUsd)} <span style={{ fontSize: "0.8rem", color: "var(--muted)", fontWeight: "normal" }}>USD</span>
+            </div>
+            <div className="metric-value" style={{ fontSize: "1.45rem", marginTop: "4px" }}>
+              {fmtMoneyArs(totals.costArs)} <span style={{ fontSize: "0.8rem", color: "var(--muted)", fontWeight: "normal" }}>ARS</span>
+            </div>
+            <div className="metric-meta">Total cost basis by currency</div>
           </div>
           <div className="metric-card soft">
             <div className="metric-label">Unrealized PnL</div>
-            <div className={`metric-value ${signedClass(totals.pnl)}`}>{fmtMoney(totals.pnl)}</div>
-            <div className="metric-meta">Based on current market quotes</div>
+            <div className={`metric-value ${signedClass(totals.pnlUsd)}`} style={{ fontSize: "1.45rem" }}>
+              {totals.pnlUsd >= 0 ? "+" : ""}{fmtMoney(totals.pnlUsd)} <span style={{ fontSize: "0.8rem", color: "var(--muted)", fontWeight: "normal" }}>USD</span>
+            </div>
+            <div className={`metric-value ${signedClass(totals.pnlArs)}`} style={{ fontSize: "1.45rem", marginTop: "4px" }}>
+              {totals.pnlArs >= 0 ? "+" : ""}{fmtMoneyArs(totals.pnlArs)} <span style={{ fontSize: "0.8rem", color: "var(--muted)", fontWeight: "normal" }}>ARS</span>
+            </div>
+            <div className="metric-meta">Gains or losses by currency</div>
           </div>
           <div className="metric-card soft">
             <div className="metric-label">Holdings</div>
@@ -1149,7 +1331,7 @@ export default function Home() {
                       <div className="performer-sub">{position.symbol}</div>
                     </div>
                     <div className="performer-values">
-                      <div>{fmtMoney(position.marketValue)}</div>
+                      <div>{position.currency === "ARS" ? fmtMoneyArs(position.marketValue) : fmtMoney(position.marketValue)}</div>
                       <div className={signedClass(position.pnlPct)}>
                         {position.pnlPct >= 0 ? "+" : ""}
                         {fmtNumber(position.pnlPct, 2)}%
@@ -1196,6 +1378,7 @@ export default function Home() {
                     assetText: "",
                     quantity: "",
                     price: "",
+                    currency: "USD",
                     date: toDateInputValue(),
                     notes: "",
                   });
@@ -1221,13 +1404,13 @@ export default function Home() {
                       {fmtNumber(position.pnlPct, 2)}%
                     </div>
                   </div>
-                  <div className="position-price">{fmtMoney(position.quote)}</div>
-                  <div className="position-meta">Avg cost {fmtMoney(position.avgCost)}</div>
+                  <div className="position-price">{position.currency === "ARS" ? fmtMoneyArs(position.quote) : fmtMoney(position.quote)}</div>
+                  <div className="position-meta">Avg cost {position.currency === "ARS" ? fmtMoneyArs(position.avgCost) : fmtMoney(position.avgCost)}</div>
                   <div className="position-footer">
                     <span>{fmtNumber(position.quantity, 4)} units</span>
-                    <strong>{fmtMoney(position.marketValue)}</strong>
+                    <strong>{position.currency === "ARS" ? fmtMoneyArs(position.marketValue) : fmtMoney(position.marketValue)}</strong>
                   </div>
-                  <div className={`position-pnl ${signedClass(position.pnl)}`}>{fmtMoney(position.pnl)}</div>
+                  <div className={`position-pnl ${signedClass(position.pnl)}`}>{position.currency === "ARS" ? fmtMoneyArs(position.pnl) : fmtMoney(position.pnl)}</div>
                 </article>
               ))
             ) : (
@@ -1259,12 +1442,12 @@ export default function Home() {
                     <div className="history-copy">
                       <div className="history-title">{tx.assetName ?? tx.symbol}</div>
                       <div className="history-sub">
-                        {tx.symbol} · {tx.assetType === "crypto" ? "Crypto" : "Equity"} · {tx.date} · {tx.notes || "No notes"}
+                        {tx.symbol} · {tx.assetType === "crypto" ? "Crypto" : tx.assetType === "ars" ? "Pesos (ARS)" : tx.assetType === "cedear" ? "CEDEAR" : `Equity (${tx.currency})`} · {tx.date} · {tx.notes || "No notes"}
                       </div>
                     </div>
                     <div className="history-meta">
                       <span className={`chip ${tx.side}`}>{tx.side === "buy" ? "BUY" : "SELL"}</span>
-                      <strong>{fmtMoney(tx.quantity * tx.price)}</strong>
+                      <strong>{tx.currency === "ARS" ? fmtMoneyArs(tx.quantity * tx.price) : fmtMoney(tx.quantity * tx.price)}</strong>
                       <button className="mini-delete" type="button" onClick={() => handleStartEdit(tx)}>
                         Edit
                       </button>
@@ -1319,33 +1502,58 @@ export default function Home() {
                 <button
                   type="button"
                   className={form.side === "buy" ? "segment active" : "segment"}
-                  onClick={() => setForm((prev) => ({ ...prev, side: "buy" }))}
+                  onClick={() => {
+                    setForm((prev) => ({ ...prev, side: "buy", assetText: "" }));
+                    setSelectedAsset(null);
+                  }}
                 >
                   Buy
                 </button>
                 <button
                   type="button"
                   className={form.side === "sell" ? "segment active" : "segment"}
-                  onClick={() => setForm((prev) => ({ ...prev, side: "sell" }))}
+                  onClick={() => {
+                    setForm((prev) => ({ ...prev, side: "sell", assetText: "" }));
+                    setSelectedAsset(null);
+                  }}
                 >
                   Sell
                 </button>
               </div>
 
-              <div className="grid-2">
+              <div className="grid-3">
                 <label>
                   Asset Type
                   <select
                     value={form.assetType}
+                    disabled={form.side === "sell"}
                     onChange={(e) => {
                       const nextType = e.target.value as AssetType;
-                      setForm((prev) => ({ ...prev, assetType: nextType, assetText: "" }));
+                      setForm((prev) => ({
+                        ...prev,
+                        assetType: nextType,
+                        assetText: "",
+                        currency: nextType === "ars" ? "ARS" : nextType === "cedear" ? "ARS" : "USD",
+                      }));
                       setSelectedAsset(null);
                       setAssetSuggestions([]);
                     }}
                   >
                     <option value="stock">Stock / ETF</option>
+                    <option value="cedear">CEDEAR</option>
                     <option value="crypto">Crypto</option>
+                    <option value="ars">Pesos Argentinos (ARS)</option>
+                  </select>
+                </label>
+                <label>
+                  Currency
+                  <select
+                    value={form.currency}
+                    onChange={(e) => setForm((prev) => ({ ...prev, currency: e.target.value }))}
+                    disabled={form.assetType === "ars" || form.side === "sell"}
+                  >
+                    <option value="USD">USD</option>
+                    <option value="ARS">ARS</option>
                   </select>
                 </label>
                 <label>
@@ -1354,56 +1562,106 @@ export default function Home() {
                 </label>
               </div>
 
-              <label className="asset-search-field">
-                Asset Name or Ticker
-                <input
-                  value={form.assetText}
-                  onChange={(e) => {
-                    setForm((prev) => ({ ...prev, assetText: e.target.value }));
-                    setSelectedAsset(null);
-                  }}
-                  placeholder={form.assetType === "crypto" ? "Bitcoin or BTC" : "Apple Inc. or AAPL"}
-                  autoComplete="off"
-                />
-              </label>
-
-              {selectedAsset ? <div className="selected-asset">Selected: {selectedLabel}</div> : null}
-
-              {assetSearching ? <div className="asset-help">Searching valid assets...</div> : null}
-
-              {assetSuggestions.length ? (
-                <div className="asset-dropdown" role="listbox" aria-label="Asset suggestions">
-                  {assetSuggestions.map((asset) => (
-                    <button
-                      key={`${asset.assetType}:${asset.symbol}`}
-                      type="button"
-                      className="asset-option"
-                      onClick={() => {
-                        setSelectedAsset(asset);
-                        setForm((prev) => ({ ...prev, assetText: assetLabel(asset) }));
-                        setAssetSuggestions([]);
+              {form.side === "sell" ? (
+                <label>
+                  Choose Asset to Sell (Seleccioná el activo a vender)
+                  <select
+                    value={selectedAsset ? `${selectedAsset.symbol}:${selectedAsset.assetType}:${form.currency}` : ""}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!val) {
+                        setSelectedAsset(null);
+                        setForm((prev) => ({ ...prev, assetText: "" }));
+                        return;
+                      }
+                      const [symbol, assetType, currency] = val.split(":");
+                      const h = openHoldingsForSell.find(
+                        (x) => x.symbol === symbol && x.assetType === assetType && x.currency === currency
+                      );
+                      if (h) {
+                        const opt: AssetOption = {
+                          symbol: h.symbol,
+                          displaySymbol: h.symbol.replace(/USDT$/i, ""),
+                          name: h.assetName || h.symbol,
+                          assetType: h.assetType as any,
+                        };
+                        setSelectedAsset(opt);
+                        setForm((prev) => ({
+                          ...prev,
+                          assetText: h.assetName || h.symbol,
+                          assetType: h.assetType,
+                          currency: h.currency,
+                        }));
+                      }
+                    }}
+                  >
+                    <option value="">-- Seleccionar activo de tu portafolio --</option>
+                    {openHoldingsForSell.map((h) => (
+                      <option key={h.key} value={`${h.symbol}:${h.assetType}:${h.currency}`}>
+                        {h.assetName || h.symbol} ({h.symbol}) — Dispo: {h.quantity} [{h.currency}]
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                <>
+                  <label className="asset-search-field">
+                    {form.assetType === "ars" ? "Investment Name (Nombre del Activo/Fondo)" : form.assetType === "cedear" ? "CEDEAR Name or Ticker" : "Asset Name or Ticker"}
+                    <input
+                      value={form.assetText}
+                      onChange={(e) => {
+                        setForm((prev) => ({ ...prev, assetText: e.target.value }));
+                        setSelectedAsset(null);
                       }}
-                    >
-                      <div>
-                        <strong>{asset.name}</strong>
-                        <span>{asset.market ? `${asset.market} · ` : ""}{asset.displaySymbol}</span>
-                      </div>
-                      <small>{asset.assetType === "crypto" ? "Crypto" : "Stock / ETF"}</small>
-                    </button>
-                  ))}
-                </div>
-              ) : null}
+                      placeholder={form.assetType === "crypto" ? "Bitcoin or BTC" : form.assetType === "ars" ? "e.g. Plazo Fijo Galicia, FCI Galileo" : form.assetType === "cedear" ? "Apple Inc., MELI or AAPL" : "Apple Inc. or AAPL"}
+                      autoComplete="off"
+                    />
 
-              {assetSearchEmpty ? <div className="asset-help danger">No valid asset found for that name or ticker.</div> : null}
+                    {assetSearching ? <div className="asset-help">Searching valid assets...</div> : null}
+
+                    {assetSuggestions.length ? (
+                      <div className="asset-dropdown" role="listbox" aria-label="Asset suggestions">
+                        {assetSuggestions.map((asset) => (
+                          <button
+                            key={`${asset.assetType}:${asset.symbol}`}
+                            type="button"
+                            className="asset-option"
+                            onClick={() => {
+                              setSelectedAsset(asset);
+                              setForm((prev) => ({ ...prev, assetText: assetLabel(asset) }));
+                              setAssetSuggestions([]);
+                            }}
+                          >
+                            <div>
+                              <strong>{asset.name}</strong>
+                              <span>{asset.market ? `${asset.market} · ` : ""}{asset.displaySymbol}</span>
+                            </div>
+                            <small>{asset.assetType === "crypto" ? "Crypto" : asset.assetType === "cedear" ? "CEDEAR" : "Stock / ETF"}</small>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+
+                    {assetSearchEmpty ? <div className="asset-help danger">No valid asset found for that name or ticker.</div> : null}
+                  </label>
+
+                  {selectedAsset && form.assetType !== "ars" ? <div className="selected-asset">Selected: {selectedLabel} {form.assetType === "cedear" ? `(Ratio ${getCedearRatio(selectedAsset.symbol)}:1)` : ""}</div> : null}
+                </>
+              )}
+
+              {form.side === "sell" && openHoldingsForSell.length === 0 ? (
+                <div className="asset-help danger">No tenés activos abiertos en tu portafolio para vender.</div>
+              ) : null}
 
               <div className="grid-2">
                 <label>
-                  Quantity
+                  Quantity {selectedHolding ? `(Max: ${selectedHolding.quantity})` : ""}
                   <input
                     value={form.quantity}
                     onChange={(e) => setForm((prev) => ({ ...prev, quantity: e.target.value }))}
                     type="number"
                     min="0"
+                    max={selectedHolding ? selectedHolding.quantity : undefined}
                     step="any"
                   />
                 </label>

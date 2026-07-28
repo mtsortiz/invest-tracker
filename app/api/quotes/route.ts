@@ -136,33 +136,58 @@ async function fetchStockQuotes(symbols: string[]): Promise<Record<string, numbe
       }
 
       try {
-        const normalized = normalizeStockSymbol(symbol);
-        const res = await fetch(`https://stooq.com/q/l/?s=${normalized}&f=sd2t2ohlcv&h&e=csv`, {
+        const res = await fetch(`https://query2.finance.yahoo.com/v8/finance/chart/${symbol}?interval=1d&range=1d`, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+          },
           cache: "no-store",
         });
         if (!res.ok) {
           return;
         }
 
-        const text = (await res.text()).trim();
-        const lines = text.split(/\r?\n/);
-        if (lines.length < 2) {
-          return;
-        }
+        const data = (await res.json()) as {
+          chart?: {
+            result?: Array<{
+              meta?: {
+                regularMarketPrice?: number;
+              };
+            }>;
+          };
+        };
 
-        const cols = lines[1].split(",");
-        const close = Number(cols[6]);
-        if (Number.isFinite(close) && close > 0) {
-          results[symbol] = close;
-          setCachedQuote(`stock:${symbol}`, close);
+        const price = data.chart?.result?.[0]?.meta?.regularMarketPrice;
+        if (typeof price === "number" && price > 0) {
+          results[symbol] = price;
+          setCachedQuote(`stock:${symbol}`, price);
+          if (symbol.endsWith(".BA")) {
+            const base = symbol.replace(/\.BA$/i, "");
+            results[base] = price;
+          }
         }
-      } catch {
-        // Ignore quote failures for this symbol.
+      } catch (err) {
+        console.error(`Error fetching Yahoo quote for ${symbol}:`, err);
       }
     })
   );
 
   return results;
+}
+
+async function fetchExchangeRate(): Promise<number> {
+  try {
+    const res = await fetch("https://dolarapi.com/v1/dolares/oficial", {
+      next: { revalidate: 3600 }
+    });
+    if (!res.ok) throw new Error("Failed to fetch official rate");
+    const data = (await res.json()) as { venta: number };
+    if (typeof data.venta === "number" && data.venta > 0) {
+      return data.venta;
+    }
+  } catch (err) {
+    console.error("Error fetching official rate:", err);
+  }
+  return 1495; // Fallback official rate
 }
 
 export async function POST(req: NextRequest) {
@@ -177,13 +202,16 @@ export async function POST(req: NextRequest) {
   const cryptoSymbols = sanitizeSymbols(payload.cryptoSymbols);
   const stockSymbols = sanitizeSymbols(payload.stockSymbols);
 
-  const [cryptoQuotes, stockQuotes] = await Promise.all([
+  const [cryptoQuotes, stockQuotes, exchangeRate] = await Promise.all([
     fetchCryptoQuotes(cryptoSymbols),
     fetchStockQuotes(stockSymbols),
+    fetchExchangeRate(),
   ]);
 
   return NextResponse.json({
     quotes: { ...cryptoQuotes, ...stockQuotes },
+    exchangeRate,
     updatedAt: new Date().toISOString(),
   });
 }
+

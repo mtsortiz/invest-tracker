@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/src/lib/prisma";
 import { auth } from "@/auth";
+import { findFile, downloadFile, uploadFile } from "@/src/lib/drive";
 
 export const runtime = "nodejs";
 
-type AssetType = "stock" | "crypto";
+type AssetType = "stock" | "crypto" | "ars" | "cedear";
 type Side = "buy" | "sell";
 
 type TransactionInput = {
@@ -15,12 +16,13 @@ type TransactionInput = {
   assetName?: string;
   quantity?: number;
   price?: number;
+  currency?: string;
   date?: string;
   notes?: string;
 };
 
 function isAssetType(value: string | undefined): value is AssetType {
-  return value === "stock" || value === "crypto";
+  return value === "stock" || value === "crypto" || value === "ars" || value === "cedear";
 }
 
 function isSide(value: string | undefined): value is Side {
@@ -49,6 +51,7 @@ function validateTransaction(payload: TransactionInput, requireId = false) {
   const side = payload.side;
   const quantity = payload.quantity;
   const price = payload.price;
+  const currency = payload.currency === "ARS" ? "ARS" : "USD";
   const rawSymbol = payload.symbol;
   const parsedDate = parseDate(payload.date);
 
@@ -76,6 +79,7 @@ function validateTransaction(payload: TransactionInput, requireId = false) {
     assetName: payload.assetName?.trim() || null,
     quantity,
     price,
+    currency,
     date: parsedDate,
     notes: payload.notes?.trim() || "",
   };
@@ -89,6 +93,7 @@ function toDto(transaction: {
   assetName: string | null;
   quantity: number;
   price: number;
+  currency: string;
   date: Date;
   notes: string;
 }) {
@@ -100,31 +105,90 @@ function toDto(transaction: {
     assetName: transaction.assetName ?? undefined,
     quantity: transaction.quantity,
     price: transaction.price,
+    currency: transaction.currency,
     date: transaction.date.toISOString().slice(0, 10),
     notes: transaction.notes,
   };
 }
 
-async function requireUserId() {
-  const session = await auth();
+async function requireSessionData() {
+  const session = await auth() as any;
   const userId = session?.user?.email;
+  const accessToken = session?.accessToken;
   if (!userId) {
     return null;
   }
+  return { userId, accessToken };
+}
 
-  return userId;
+async function syncToDrive(userId: string, accessToken: string) {
+  try {
+    const transactions = await prisma.transaction.findMany({
+      where: { userId },
+      orderBy: { date: "asc" },
+    });
+    const mapped = transactions.map((t) => ({
+      id: t.id,
+      assetType: t.assetType,
+      side: t.side,
+      symbol: t.symbol,
+      assetName: t.assetName,
+      quantity: t.quantity,
+      price: t.price,
+      currency: t.currency,
+      date: t.date.toISOString().slice(0, 10),
+      notes: t.notes,
+    }));
+    const fileId = await findFile(accessToken);
+    await uploadFile(accessToken, mapped, fileId);
+  } catch (err) {
+    console.error("Failed to sync transactions to Drive:", err);
+  }
 }
 
 export async function GET() {
-  const userId = await requireUserId();
-  if (!userId) {
+  const sessionData = await requireSessionData();
+  if (!sessionData) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+  const { userId, accessToken } = sessionData;
 
-  const transactions = await prisma.transaction.findMany({
+  let transactions = await prisma.transaction.findMany({
     where: { userId },
     orderBy: { date: "asc" },
   });
+
+  if (transactions.length === 0 && accessToken) {
+    const fileId = await findFile(accessToken);
+    if (fileId) {
+      const downloaded = await downloadFile(accessToken, fileId);
+      if (downloaded && Array.isArray(downloaded) && downloaded.length > 0) {
+        for (const tx of downloaded) {
+          await prisma.transaction.upsert({
+            where: { id: tx.id },
+            update: {},
+            create: {
+              id: tx.id,
+              userId,
+              assetType: tx.assetType,
+              side: tx.side,
+              symbol: tx.symbol,
+              assetName: tx.assetName || null,
+              quantity: Number(tx.quantity),
+              price: Number(tx.price),
+              currency: tx.currency || "USD",
+              date: new Date(tx.date),
+              notes: tx.notes || "",
+            },
+          });
+        }
+        transactions = await prisma.transaction.findMany({
+          where: { userId },
+          orderBy: { date: "asc" },
+        });
+      }
+    }
+  }
 
   return NextResponse.json({
     transactions: transactions.map(toDto),
@@ -132,10 +196,11 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  const userId = await requireUserId();
-  if (!userId) {
+  const sessionData = await requireSessionData();
+  if (!sessionData) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+  const { userId, accessToken } = sessionData;
 
   let payload: TransactionInput;
   try {
@@ -159,19 +224,25 @@ export async function POST(req: NextRequest) {
       assetName: parsed.assetName,
       quantity: parsed.quantity,
       price: parsed.price,
+      currency: parsed.currency,
       date: parsed.date,
       notes: parsed.notes,
     },
   });
 
+  if (accessToken) {
+    await syncToDrive(userId, accessToken);
+  }
+
   return NextResponse.json({ transaction: toDto(created) }, { status: 201 });
 }
 
 export async function PUT(req: NextRequest) {
-  const userId = await requireUserId();
-  if (!userId) {
+  const sessionData = await requireSessionData();
+  if (!sessionData) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+  const { userId, accessToken } = sessionData;
 
   let payload: TransactionInput;
   try {
@@ -203,28 +274,41 @@ export async function PUT(req: NextRequest) {
       assetName: parsed.assetName,
       quantity: parsed.quantity,
       price: parsed.price,
+      currency: parsed.currency,
       date: parsed.date,
       notes: parsed.notes,
     },
   });
 
+  if (accessToken) {
+    await syncToDrive(userId, accessToken);
+  }
+
   return NextResponse.json({ transaction: toDto(updated) });
 }
 
 export async function DELETE(req: NextRequest) {
-  const userId = await requireUserId();
-  if (!userId) {
+  const sessionData = await requireSessionData();
+  if (!sessionData) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+  const { userId, accessToken } = sessionData;
 
   const id = req.nextUrl.searchParams.get("id");
 
   if (!id) {
     await prisma.transaction.deleteMany({ where: { userId } });
+    if (accessToken) {
+      await syncToDrive(userId, accessToken);
+    }
     return NextResponse.json({ ok: true, transactions: [] });
   }
 
   await prisma.transaction.deleteMany({ where: { id, userId } });
+
+  if (accessToken) {
+    await syncToDrive(userId, accessToken);
+  }
 
   const transactions = await prisma.transaction.findMany({ where: { userId }, orderBy: { date: "asc" } });
   return NextResponse.json({
