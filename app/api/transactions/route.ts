@@ -112,7 +112,7 @@ function toDto(transaction: {
 }
 
 async function requireSessionData() {
-  const session = await auth() as any;
+  const session = (await auth()) as any;
   const userId = session?.user?.email;
   const accessToken = session?.accessToken;
   if (!userId) {
@@ -127,7 +127,7 @@ async function syncToDrive(userId: string, accessToken: string) {
       where: { userId },
       orderBy: { date: "asc" },
     });
-    const mapped = transactions.map((t) => ({
+    const mapped = transactions.map((t: any) => ({
       id: t.id,
       assetType: t.assetType,
       side: t.side,
@@ -136,7 +136,7 @@ async function syncToDrive(userId: string, accessToken: string) {
       quantity: t.quantity,
       price: t.price,
       currency: t.currency,
-      date: t.date.toISOString().slice(0, 10),
+      date: t.date instanceof Date ? t.date.toISOString().slice(0, 10) : String(t.date),
       notes: t.notes,
     }));
     const fileId = await findFile(accessToken);
@@ -256,12 +256,11 @@ export async function PUT(req: NextRequest) {
     return NextResponse.json({ error: "Invalid transaction payload" }, { status: 400 });
   }
 
-  const existing = await prisma.transaction.findUnique({ where: { id: parsed.id } });
-  if (!existing) {
-    return NextResponse.json({ error: "Transaction not found" }, { status: 404 });
-  }
+  const existing = await prisma.transaction.findFirst({
+    where: { id: parsed.id, userId },
+  });
 
-  if (existing.userId !== userId) {
+  if (!existing) {
     return NextResponse.json({ error: "Transaction not found" }, { status: 404 });
   }
 
@@ -295,24 +294,27 @@ export async function DELETE(req: NextRequest) {
   const { userId, accessToken } = sessionData;
 
   const id = req.nextUrl.searchParams.get("id");
+  if (id) {
+    const existing = await prisma.transaction.findFirst({
+      where: { id, userId },
+    });
 
-  if (!id) {
-    await prisma.transaction.deleteMany({ where: { userId } });
-    if (accessToken) {
-      await syncToDrive(userId, accessToken);
+    if (!existing) {
+      return NextResponse.json({ error: "Transaction not found" }, { status: 404 });
     }
-    return NextResponse.json({ ok: true, transactions: [] });
-  }
 
-  await prisma.transaction.deleteMany({ where: { id, userId } });
+    await prisma.transaction.delete({
+      where: { id },
+    });
+  } else {
+    await prisma.transaction.deleteMany({
+      where: { userId },
+    });
+  }
 
   if (accessToken) {
     await syncToDrive(userId, accessToken);
   }
 
-  const transactions = await prisma.transaction.findMany({ where: { userId }, orderBy: { date: "asc" } });
-  return NextResponse.json({
-    ok: true,
-    transactions: transactions.map(toDto),
-  });
+  return NextResponse.json({ success: true });
 }
